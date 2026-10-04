@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { fetchMe, logout, setToken } from "./api";
+import { fetchMe, getToken, logout, setToken } from "./api";
 import SignIn from "./pages/SignIn";
 import Dashboard from "./pages/Dashboard";
 import HowItWorks from "./pages/HowItWorks";
@@ -40,6 +40,13 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    // No stored token means signed out for certain, so skip the round trip
+    // (which can stall on an API cold start) and show sign-in immediately.
+    // The #token= handler above runs first and stores the token if present.
+    if (!getToken()) {
+      setUser(null);
+      return;
+    }
     fetchMe()
       .then(setUser)
       .catch(() => setUser(null));
