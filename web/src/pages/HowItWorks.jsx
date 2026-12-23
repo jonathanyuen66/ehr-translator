@@ -193,6 +193,11 @@ export function HowItWorksContent({ headingLevel = "h1" }) {
           <p>
             <Rich text={t("howItWorks.details.whyTwoLayers")} />
           </p>
+          <h3>
+            {t("howItWorks.details.reviewTitle")}{" "}
+            <span className="status-chip status-chip-live">{t("howItWorks.roadmap.activeNow")}</span>
+          </h3>
+          <p>{t("howItWorks.details.reviewBody")}</p>
         </div>
       </details>
     </>

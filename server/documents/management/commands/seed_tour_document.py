@@ -2,11 +2,13 @@ import io
 
 from django.core.files.base import ContentFile
 from django.core.management.base import BaseCommand
+from django.utils import timezone
 
 from accounts.models import User
 from documents.gemini import LANGUAGE_NAMES
 from documents.models import Document
-from documents.services import build_findings_with_candidates, extract_text, get_or_create_annotation
+from documents.redaction import apply
+from documents.services import build_findings_with_candidates, get_or_create_annotation, prepare_for_review
 
 TOUR_USER_EMAIL = "tour@plainmed.local"
 
@@ -66,9 +68,13 @@ class Command(BaseCommand):
             is_tour_sample=True,
         )
         document.file.save("sample-report.pdf", ContentFile(_build_sample_pdf()), save=False)
-        document.extracted_text = extract_text(document.file)
+        prepare_for_review(document)
+        # The tour's review step is practice only, so the sample is seeded as
+        # if its automatic redactions had been confirmed unchanged.
+        document.redacted_text = apply(document.extracted_text, document.layout, document.redactions)
+        document.redaction_confirmed_at = timezone.now()
         document.status = Document.Status.READY
-        document.findings, document.search_context = build_findings_with_candidates(document.extracted_text)
+        document.findings, document.search_context = build_findings_with_candidates(document.redacted_text)
         document.save()
 
         for language in LANGUAGE_NAMES:

@@ -35,7 +35,9 @@ logger = logging.getLogger(__name__)
 #
 # This is still a mitigation, not a guarantee: NER models make mistakes (miss
 # unusual names, occasionally mis-tag ordinary words), and de-identification
-# in general is a hard, actively-researched problem. It exists specifically
+# in general is a hard, actively-researched problem. That's why its output is
+# only a proposal: the reader checks and corrects it (see redaction.py) before
+# any of the text reaches the AI. It exists specifically
 # because the Gemini free tier's terms permit Google to use inputs to improve
 # their products — reducing exposure, not eliminating it.
 
@@ -75,34 +77,76 @@ def _get_nlp():
     return _nlp
 
 
-def _redact_entities(text: str) -> str:
-    doc = _get_nlp()(text)
-    pieces = []
+Span = tuple[int, int]
+
+REDACTED = "[REDACTED]"
+
+
+def _merge(text: str, spans: list[Span]) -> list[Span]:
+    """Sorted, non-overlapping spans. Spans separated only by spaces are
+    joined too, so a first and last name found separately read as one
+    redaction rather than two back-to-back tokens."""
+    merged: list[Span] = []
+    for start, end in sorted(s for s in spans if s[0] < s[1]):
+        if merged and not text[merged[-1][1]:start].strip(" \t"):
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _mask(text: str, spans: list[Span]) -> tuple[str, list[Span]]:
+    """Replaces each span with the redaction token, and returns alongside it
+    the span of the original text that every character of the result stands
+    for — what lets a later pass read the already-masked text but still
+    report where in the *original* it found something."""
+    pieces: list[str] = []
+    origins: list[Span] = []
     cursor = 0
-    for ent in doc.ents:
-        if ent.label_ not in _NER_LABELS_TO_REDACT:
-            continue
-        pieces.append(text[cursor:ent.start_char])
-        pieces.append("[REDACTED]")
-        cursor = ent.end_char
+    for start, end in spans:
+        pieces += [text[cursor:start], REDACTED]
+        origins += [(i, i + 1) for i in range(cursor, start)]
+        origins += [(start, end)] * len(REDACTED)
+        cursor = end
     pieces.append(text[cursor:])
-    return "".join(pieces)
+    origins += [(i, i + 1) for i in range(cursor, len(text))]
+    return "".join(pieces), origins
 
 
-def _redact_narrative_patient_name(text: str) -> str:
-    def replace(match):
-        # Skip "Patient Name:" itself — that's the field label, already
-        # handled (and already redacted) by _FIELD_REGEX above. Only redact
-        # narrative mentions like "Patient Jane Doe presents...".
-        if re.match(r"\s*:", text[match.end():]):
-            return match.group(0)
-        return match.group(0).replace(match.group("name"), "[REDACTED]")
+def _labeled_field_spans(text: str) -> list[Span]:
+    return [m.span("value") for m in _FIELD_REGEX.finditer(text)]
 
-    return _NARRATIVE_PATIENT_NAME_REGEX.sub(replace, text)
+
+def _narrative_name_spans(text: str) -> list[Span]:
+    # Skip "Patient Name:" itself — that's the field label, already handled
+    # (and already redacted) by _FIELD_REGEX above. Only redact narrative
+    # mentions like "Patient Jane Doe presents...".
+    return [
+        m.span("name")
+        for m in _NARRATIVE_PATIENT_NAME_REGEX.finditer(text)
+        if not re.match(r"\s*:", text[m.end():])
+    ]
+
+
+def _entity_spans(text: str) -> list[Span]:
+    return [
+        (ent.start_char, ent.end_char)
+        for ent in _get_nlp()(text).ents
+        if ent.label_ in _NER_LABELS_TO_REDACT
+    ]
+
+
+def find_spans(text: str) -> list[Span]:
+    """Every part of `text` the four passes would redact, as offsets into it."""
+    spans = _merge(text, dlp.find_spans(text))
+    for find in (_labeled_field_spans, _narrative_name_spans, _entity_spans):
+        # Each pass reads the text with the earlier ones' redactions already
+        # applied, then has its own hits mapped back to the original.
+        masked, origins = _mask(text, spans)
+        found = [(origins[a][0], origins[b - 1][1]) for a, b in find(masked) if a < b]
+        spans = _merge(text, spans + found)
+    return spans
 
 
 def deidentify(text: str) -> str:
-    text = dlp.redact(text)
-    text = _FIELD_REGEX.sub(lambda m: f"{m.group('label')} [REDACTED]", text)
-    text = _redact_narrative_patient_name(text)
-    return _redact_entities(text)
+    return _mask(text, find_spans(text))[0]

@@ -16,14 +16,49 @@ def _get_client():
     return _client
 
 
-def extract_text(image_bytes: bytes) -> str:
+# What Vision says follows a symbol, as text. EOL_SURE_SPACE and LINE_BREAK
+# both end a line; HYPHEN is a word split across lines.
+_BREAKS = vision.TextAnnotation.DetectedBreak.BreakType
+_BREAK_TEXT = {
+    _BREAKS.SPACE: " ",
+    _BREAKS.SURE_SPACE: " ",
+    _BREAKS.EOL_SURE_SPACE: "\n",
+    _BREAKS.HYPHEN: "-\n",
+    _BREAKS.LINE_BREAK: "\n",
+}
+
+
+def _read_words(annotation) -> tuple[str, list[list]]:
+    """The page's text, plus where each word of it sits: [page, x0, y0, x1,
+    y1, start, end], the box as fractions of the image and start/end as
+    offsets into the text. The text is assembled here rather than taken from
+    annotation.text so those offsets are right by construction."""
+    text = ""
+    words = []
+    for number, page in enumerate(annotation.pages):
+        for block in page.blocks:
+            for paragraph in block.paragraphs:
+                for word in paragraph.words:
+                    start = len(text)
+                    text += "".join(symbol.text for symbol in word.symbols)
+                    xs = [v.x / page.width for v in word.bounding_box.vertices]
+                    ys = [v.y / page.height for v in word.bounding_box.vertices]
+                    if len(text) > start:
+                        words.append([number, min(xs), min(ys), max(xs), max(ys), start, len(text)])
+                    if word.symbols:
+                        text += _BREAK_TEXT.get(word.symbols[-1].property.detected_break.type_, "")
+    return text, words
+
+
+def extract_text(image_bytes: bytes) -> tuple[str, list[list]]:
     """OCR pass for an image upload (JPG/PNG/HEIC) — the image-upload
     equivalent of pdfplumber's role for a PDF in services.py: turns the
     upload into plain text, before anything else in the pipeline runs.
     Its output flows through the exact same deidentify()/Gemini path as
     PDF-extracted text, so this must never hand back anything the model
     itself has interpreted — just the literal text on the page, the same
-    contract pdfplumber already has.
+    contract pdfplumber already has. Returns the text along with each word's
+    position (see _read_words), which the review screen draws redactions with.
 
     Raises if VISION_PROJECT_ID isn't configured, rather than the
     skip-with-a-warning pattern documents/dlp.py uses — DLP is one
@@ -51,4 +86,4 @@ def extract_text(image_bytes: bytes) -> str:
     response = _get_client().document_text_detection(image=image)
     if response.error.message:
         raise RuntimeError(f"Cloud Vision OCR failed: {response.error.message}")
-    return response.full_text_annotation.text.strip()
+    return _read_words(response.full_text_annotation)

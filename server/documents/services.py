@@ -4,11 +4,11 @@ import re
 
 import pdfplumber
 import pillow_heif
-from PIL import Image
+from PIL import Image, ImageOps
 
-from . import gemini, pubmed, translate, vision
+from . import gemini, pubmed, redaction, translate, vision
 from .deidentify import deidentify
-from .models import Annotation
+from .models import Annotation, Document
 
 logger = logging.getLogger(__name__)
 
@@ -21,7 +21,7 @@ _IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".heic", ".heif")
 
 class PersonalInfoSelected(Exception):
     """Raised by explain_ad_hoc_term when the selected text itself looks
-    like personal information, rather than a clinical term."""
+    like personal information, or was hidden by the reader during review."""
 
 
 _NON_ALNUM = re.compile(r"[^0-9a-z]+")
@@ -149,46 +149,122 @@ def _select_candidates(specs: list[dict], pools: list[list[dict]]) -> list[list[
     return selected
 
 
-def extract_text(file_field) -> str:
+def extract_text(file_field) -> tuple[str, dict]:
     """Extract text from a Django FileField, routing to whichever extractor
     matches the upload — a PDF's own text layer via pdfplumber, or Cloud
     Vision OCR for a photographed/scanned image. The extension has already
     been validated by DocumentSerializer.validate_file by the time this
     runs, so it's a safe dispatch key here.
+
+    Returns the text and its layout: where each word sits on the page (see
+    redaction.py), so redactions can be shown on the document itself.
     """
-    name = (file_field.name or "").lower()
-    if name.endswith(_IMAGE_EXTENSIONS):
+    if is_image(file_field):
         return _extract_text_from_image(file_field)
     return _extract_text_from_pdf(file_field)
 
 
-def _extract_text_from_pdf(file_field) -> str:
+def is_image(file_field) -> bool:
+    return (file_field.name or "").lower().endswith(_IMAGE_EXTENSIONS)
+
+
+def _visible_box(page) -> tuple[float, float, float, float]:
+    """The part of a page that viewers show, in the coordinates pdfplumber
+    gives characters in. That's the crop box, which can be smaller than the
+    full page. Worked out from the PDF's own (unrotated, bottom-up) boxes
+    because pdfplumber's page.cropbox is wrong on rotated pages."""
+    full, crop = page.page_obj.mediabox, page.page_obj.cropbox or page.page_obj.mediabox
+    # Clockwise from the left, so rotating the page just shifts the list.
+    margins = [
+        max(crop[0] - full[0], 0),
+        max(full[3] - crop[3], 0),
+        max(full[2] - crop[2], 0),
+        max(crop[1] - full[1], 0),
+    ]
+    turns = page.rotation // 90
+    left, top, right, bottom = margins[-turns:] + margins[:-turns] if turns else margins
+    x0, y0, x1, y1 = page.bbox
+    return x0 + left, y0 + top, x1 - right, y1 - bottom
+
+
+def _extract_text_from_pdf(file_field) -> tuple[str, dict]:
     file_field.open("rb")
+    text, pages, words = "", [], []
     try:
         with pdfplumber.open(file_field) as pdf:
-            pages_text = [page.extract_text() or "" for page in pdf.pages]
+            for number, page in enumerate(pdf.pages):
+                left, top, right, bottom = _visible_box(page)
+                width, height = right - left, bottom - top
+                pages.append({"width": float(width), "height": float(height)})
+                # Blank lines between pages, but never leading ones.
+                text += "\n\n" if text else ""
+                # The same text page.extract_text() gives, but still paired
+                # with the character object each piece of it came from.
+                run = []
+                for chunk, char in page.get_textmap().tuples + [("\n", None)]:
+                    if chunk.isspace():
+                        if run:
+                            box = [
+                                (min(c["x0"] for c in run) - left) / width,
+                                (min(c["top"] for c in run) - top) / height,
+                                (max(c["x1"] for c in run) - left) / width,
+                                (max(c["bottom"] for c in run) - top) / height,
+                            ]
+                            words.append([number, *(round(float(v), 5) for v in box), start, len(text)])
+                            run = []
+                        text += chunk
+                        continue
+                    if not run:
+                        start = len(text)
+                    text += chunk
+                    if char is not None:
+                        run.append(char)
+                text = text.rstrip()
     finally:
         file_field.close()
-    return "\n\n".join(pages_text).strip()
+    return text, {"pages": pages, "words": words}
 
 
-def _extract_text_from_image(file_field) -> str:
-    # Normalized to plain JPEG bytes regardless of source format — Cloud
-    # Vision doesn't accept HEIC/HEIF directly, and re-encoding every format
-    # through the same path (rather than branching HEIC vs. everything
-    # else) keeps this to one code path instead of two.
+def image_as_jpeg(file_field) -> tuple[bytes, int, int]:
+    """The upload as plain JPEG bytes, regardless of source format — neither
+    Cloud Vision nor most browsers accept HEIC/HEIF directly. The photo's own
+    rotation tag is applied to the pixels, so OCR, the word positions it
+    returns, and the picture on the review screen all agree which way is up."""
     file_field.open("rb")
     try:
-        image = Image.open(file_field)
-        image = image.convert("RGB")
+        image = ImageOps.exif_transpose(Image.open(file_field)).convert("RGB")
         buffer = io.BytesIO()
         image.save(buffer, format="JPEG", quality=92)
     finally:
         file_field.close()
-    return vision.extract_text(buffer.getvalue())
+    return buffer.getvalue(), image.width, image.height
 
 
-def build_findings_with_candidates(extracted_text: str) -> tuple[list[dict], dict]:
+def _extract_text_from_image(file_field) -> tuple[str, dict]:
+    jpeg, width, height = image_as_jpeg(file_field)
+    text, words = vision.extract_text(jpeg)
+    return text.rstrip(), {"pages": [{"width": width, "height": height}], "words": words}
+
+
+def prepare_for_review(document) -> None:
+    """Everything that happens before the reader's own check: read the text
+    and propose redactions. Nothing here reaches the AI."""
+    document.extracted_text, document.layout = extract_text(document.file)
+    document.redactions = redaction.propose(document.extracted_text, document.layout)
+
+
+def text_for_ai(document) -> str:
+    """The only version of a document's text any AI prompt may be built from:
+    the one its owner approved. Documents from before the review step have no
+    approved text, so those are redacted automatically, as they always were."""
+    if document.redaction_confirmed_at is not None:
+        return document.redacted_text
+    if document.status != Document.Status.READY:
+        raise RuntimeError("This document's redactions haven't been confirmed.")
+    return deidentify(document.extracted_text)
+
+
+def build_findings_with_candidates(deidentified: str) -> tuple[list[dict], dict]:
     """Language-independent pass: identify findings in the report, retrieve
     PubMed candidates for each, and keep only the ones a relevance grader
     judges genuinely about the concept. Returns (findings, context) — the
@@ -197,7 +273,6 @@ def build_findings_with_candidates(extracted_text: str) -> tuple[list[dict], dic
     switching the annotation language later needs no re-run of any of this,
     and the on-demand explain path can search in the same context.
     """
-    deidentified = deidentify(extracted_text)
     identified = gemini.identify_findings(deidentified)
     context = identified["context"]
 
@@ -232,7 +307,7 @@ def build_findings_with_candidates(extracted_text: str) -> tuple[list[dict], dic
     return findings_with_candidates, context
 
 
-def _generate_english_annotations(extracted_text: str, findings_with_candidates: list[dict]) -> dict:
+def _generate_english_annotations(deidentified: str, findings_with_candidates: list[dict]) -> dict:
     """The one Gemini generation pass per document: a grounded,
     plain-language summary + per-finding explanations, always in English.
     Every other language's Annotation is *derived* from this one via
@@ -245,7 +320,6 @@ def _generate_english_annotations(extracted_text: str, findings_with_candidates:
     if not findings_with_candidates:
         return {"summary": "", "items": []}
 
-    deidentified = deidentify(extracted_text)
     gemini_input = [
         {
             "term": f["term"],
@@ -317,8 +391,8 @@ def get_or_create_annotation(document, language: str) -> Annotation:
 
     This is what makes switching languages instant after the first request:
     translation is the only extra work involved, and it's cheap and fast
-    enough that DocumentViewSet.perform_create also does it eagerly for
-    every supported language right after upload, rather than waiting for a
+    enough that DocumentViewSet.confirm also does it eagerly for every
+    supported language as soon as the reader confirms, rather than waiting for a
     reader to actually ask for Spanish or Traditional Chinese.
     """
     annotation = Annotation.objects.filter(document=document, language=language).first()
@@ -327,7 +401,7 @@ def get_or_create_annotation(document, language: str) -> Annotation:
 
     english = Annotation.objects.filter(document=document, language="en").first()
     if english is None:
-        result = _generate_english_annotations(document.extracted_text, document.findings)
+        result = _generate_english_annotations(text_for_ai(document), document.findings)
         english, _ = Annotation.objects.update_or_create(
             document=document,
             language="en",
@@ -409,7 +483,7 @@ def explain_ad_hoc_term(document, term: str, language: str) -> dict:
     # DB edit, whatever) — a cache is not itself a safety net, so it doesn't
     # get to keep re-serving something that check would refuse today.
     cached = _find_cached_explanation(requested_annotation, term)
-    if cached is not None and deidentify(cached["term"]) == cached["term"]:
+    if cached is not None and not redaction.is_private(document, cached["term"]):
         return cached
     if cached is not None:
         logger.warning("Purging stale/corrupted cached explanation for term %r", term)
@@ -419,13 +493,12 @@ def explain_ad_hoc_term(document, term: str, language: str) -> dict:
     # deidentify()'d text, so it can never propose a raw identifier as a
     # "finding" in the first place), the reader can select literally
     # anything in the original, un-redacted document — including their own
-    # name or DOB. Run the exact same redaction pipeline over the selection
-    # itself: if it would redact anything at all, treat that as personal
-    # information and refuse, before term ever reaches PubMed or Gemini.
-    if deidentify(term) != term:
+    # name or DOB, or something they hid by hand while reviewing. Refuse any
+    # of that before term ever reaches PubMed or Gemini.
+    if redaction.is_private(document, term):
         raise PersonalInfoSelected(term)
 
-    deidentified = deidentify(document.extracted_text)
+    deidentified = text_for_ai(document)
 
     # Same retrieval as the automatic pass — searched in this document's scan
     # context (saved at upload), reranked, relevance-graded — so an ad-hoc
