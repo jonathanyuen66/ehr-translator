@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { deleteDocument, fetchTourDocument, listDocuments, renameDocument, uploadDocument } from "../api";
 import DocumentViewer from "./DocumentViewer";
+import RedactionReview from "./RedactionReview";
 import TourCoach from "../tour/TourCoach";
+import { FIRST_VIEWER_STEP, TOUR_STEPS } from "../tour/tourSteps";
 import { Rich, useLanguage } from "../i18n";
 
 // There's no separate "name" field on the account (accounts/models.py —
@@ -18,6 +20,8 @@ function statusPill(status, t) {
   switch (status) {
     case "ready":
       return { label: t("dashboard.statusReady"), className: "pill-ready" };
+    case "review":
+      return { label: t("dashboard.statusReview"), className: "pill-review" };
     case "processing":
       return { label: t("dashboard.statusProcessing"), className: "pill-processing" };
     case "failed":
@@ -32,15 +36,19 @@ function greetingSubline(documents, t) {
     return t("dashboard.greetingEmpty");
   }
   const ready = documents.filter((d) => d.status === "ready").length;
+  const review = documents.filter((d) => d.status === "review").length;
   const processing = documents.filter((d) => d.status === "processing").length;
   const failed = documents.filter((d) => d.status === "failed").length;
 
   const parts = [];
+  if (review > 0) parts.push(t("dashboard.needReview", { n: review }));
   if (ready > 0) parts.push(t("dashboard.reportsReady", { n: ready }));
   if (processing > 0) parts.push(t("dashboard.moreProcessing", { n: processing }));
   if (failed > 0) parts.push(t("dashboard.couldntProcessed", { n: failed }));
   return parts.length > 0 ? parts.join(" ") : t("dashboard.nothingNew");
 }
+
+const PROCESSING_POLL_MS = 5000;
 
 export default function Dashboard({ user, onSignOut, onShowHowItWorks }) {
   const { t } = useLanguage();
@@ -52,6 +60,7 @@ export default function Dashboard({ user, onSignOut, onShowHowItWorks }) {
   const [openMenuId, setOpenMenuId] = useState(null);
   const [tourActive, setTourActive] = useState(false);
   const [tourDoc, setTourDoc] = useState(null);
+  const [tourStep, setTourStep] = useState(0);
   const [tourError, setTourError] = useState("");
   const fileInputRef = useRef(null);
 
@@ -65,6 +74,19 @@ export default function Dashboard({ user, onSignOut, onShowHowItWorks }) {
       .catch((err) => setError(err.message));
   }
 
+  // An explanation someone confirmed and then walked away from finishes on
+  // the server; this is what makes it show up as ready.
+  const anyProcessing = Boolean(documents?.some((d) => d.status === "processing"));
+  useEffect(() => {
+    if (!anyProcessing) return;
+    const timer = setInterval(() => {
+      listDocuments()
+        .then(setDocuments)
+        .catch(() => {});
+    }, PROCESSING_POLL_MS);
+    return () => clearInterval(timer);
+  }, [anyProcessing]);
+
   // Single-step upload — no separate "confirm" click, whether the file came
   // from the picker or a drop. The display name isn't collected up front
   // (the API already falls back to the original filename); rename after the
@@ -76,6 +98,9 @@ export default function Dashboard({ user, onSignOut, onShowHowItWorks }) {
     try {
       const doc = await uploadDocument(file, "");
       setDocuments((docs) => [doc, ...(docs || [])]);
+      // Straight on to checking the redactions, unless they've opened
+      // something else in the meantime.
+      if (doc.status === "review") setViewing((current) => current ?? doc);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -144,6 +169,7 @@ export default function Dashboard({ user, onSignOut, onShowHowItWorks }) {
     try {
       const doc = await fetchTourDocument();
       setTourDoc(doc);
+      setTourStep(0);
       setTourActive(true);
     } catch (err) {
       setTourError(err.message);
@@ -164,15 +190,44 @@ export default function Dashboard({ user, onSignOut, onShowHowItWorks }) {
     ? tourDoc && { ...tourDoc, display_name: t("tour.sampleDocumentTitle") }
     : viewing;
 
+  function closeDocument() {
+    setViewing(null);
+    // Its status may have moved on (e.g. they confirmed, then went back
+    // without waiting for the explanation).
+    refresh();
+  }
+
+  function handleConfirmed(updated) {
+    setDocuments((docs) => docs?.map((d) => (d.id === updated.id ? updated : d)));
+    setViewing(updated);
+  }
+
+  const reviewing = tourActive ? TOUR_STEPS[tourStep].screen === "review" : viewing?.status === "review";
+
+  if (activeDocument && reviewing) {
+    return (
+      <>
+        <RedactionReview
+          key={activeDocument.id}
+          document={activeDocument}
+          practice={tourActive}
+          onBack={tourActive ? endTour : closeDocument}
+          onConfirmed={tourActive ? () => setTourStep(FIRST_VIEWER_STEP) : handleConfirmed}
+        />
+        {tourActive && <TourCoach stepIndex={tourStep} onStep={setTourStep} onFinish={endTour} />}
+      </>
+    );
+  }
+
   if (activeDocument) {
     return (
       <>
         <DocumentViewer
           document={activeDocument}
-          onBack={tourActive ? endTour : () => setViewing(null)}
+          onBack={tourActive ? endTour : closeDocument}
           onShowHowItWorks={onShowHowItWorks}
         />
-        {tourActive && <TourCoach onFinish={endTour} />}
+        {tourActive && <TourCoach stepIndex={tourStep} onStep={setTourStep} onFinish={endTour} />}
       </>
     );
   }
@@ -308,6 +363,11 @@ export default function Dashboard({ user, onSignOut, onShowHowItWorks }) {
                       </p>
                     </div>
                     <div className="dash-doc-acts">
+                      {doc.status === "review" && (
+                        <button className="btn btn-primary" onClick={() => setViewing(doc)}>
+                          {t("dashboard.reviewRedactions")}
+                        </button>
+                      )}
                       {doc.status === "ready" && (
                         <button className="btn btn-primary" onClick={() => setViewing(doc)}>
                           {t("dashboard.readExplanation")}

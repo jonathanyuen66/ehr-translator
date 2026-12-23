@@ -5,73 +5,70 @@ import { TOUR_STEPS } from "./tourSteps";
 const SPOTLIGHT_PADDING = 8;
 const CALLOUT_WIDTH = 340;
 const MARGIN = 12;
+// Enough height for the longest step's callout.
+const CALLOUT_SPACE = 260;
 
-// Tracks the live viewport rect of the element a step points at — re-queried
-// on a MutationObserver (the target may not exist yet, e.g. annotations
-// still loading) and kept current across resize/scroll, the same
-// viewport-relative approach ExplainPopover.jsx already uses for its own
-// positioning.
+// Tracks the live viewport rect of the element a step points at. Measured
+// every frame while the tour is open rather than on scroll/resize events: the
+// target can appear late (annotations still loading) or be pushed around by
+// other content loading in, neither of which fires either event.
 function useTargetRect(selector) {
   const [rect, setRect] = useState(null);
 
   useEffect(() => {
-    if (!selector) {
-      setRect(null);
-      return;
-    }
+    setRect(null);
+    if (!selector) return;
 
-    let cancelled = false;
-    let scrolledOnce = false;
-    let observer = null;
-
+    let frame;
+    let last = "";
     function measure() {
       const el = document.querySelector(selector);
-      if (!el) return false;
-      if (!scrolledOnce) {
-        el.scrollIntoView({ block: "center", behavior: "smooth" });
-        scrolledOnce = true;
+      if (el) {
+        const { top, left, width, height, bottom } = el.getBoundingClientRect();
+        if (!last) {
+          // A target too tall to fit is shown from its top, where its content
+          // starts, instead of centered on its middle.
+          el.scrollIntoView({
+            block: height > window.innerHeight * 0.8 ? "start" : "center",
+            behavior: "smooth",
+          });
+        }
+        const current = [top, left, width, height].join();
+        if (current !== last) {
+          last = current;
+          setRect({ top, left, width, height, bottom });
+        }
       }
-      if (!cancelled) setRect(el.getBoundingClientRect());
-      return true;
+      frame = requestAnimationFrame(measure);
     }
-
-    if (!measure()) {
-      observer = new MutationObserver(() => measure());
-      observer.observe(document.body, { childList: true, subtree: true });
-    }
-
-    function handleReflow() {
-      measure();
-    }
-    window.addEventListener("resize", handleReflow);
-    window.addEventListener("scroll", handleReflow, true);
-
-    return () => {
-      cancelled = true;
-      observer?.disconnect();
-      window.removeEventListener("resize", handleReflow);
-      window.removeEventListener("scroll", handleReflow, true);
-    };
+    measure();
+    return () => cancelAnimationFrame(frame);
   }, [selector]);
 
   return rect;
 }
 
+// Below the target if there's room, else above it, else (a target that fills
+// the screen) at the foot of the screen, clear of the content at its top.
 function calloutPosition(rect) {
   if (!rect) return null;
-  const spaceBelow = window.innerHeight - rect.bottom;
-  const top =
-    spaceBelow > 200
-      ? Math.min(rect.bottom + SPOTLIGHT_PADDING + 4, window.innerHeight - MARGIN)
-      : Math.max(rect.top - SPOTLIGHT_PADDING - 4, MARGIN);
-  const align = spaceBelow > 200 ? "top" : "bottom";
-  const left = Math.min(Math.max(rect.left, MARGIN), window.innerWidth - CALLOUT_WIDTH - MARGIN);
-  return { top, left, align };
+  const left = Math.min(
+    Math.max(rect.left, MARGIN),
+    Math.max(window.innerWidth - CALLOUT_WIDTH - MARGIN, MARGIN)
+  );
+  if (window.innerHeight - rect.bottom > CALLOUT_SPACE) {
+    return { top: Math.max(rect.bottom + SPOTLIGHT_PADDING + 4, MARGIN), left };
+  }
+  if (rect.top > CALLOUT_SPACE) {
+    return { bottom: window.innerHeight - rect.top + SPOTLIGHT_PADDING + 4, left };
+  }
+  return { bottom: MARGIN, left };
 }
 
-export default function TourCoach({ onFinish }) {
+// The current step lives in Dashboard, since it also decides which screen the
+// tour is on.
+export default function TourCoach({ stepIndex, onStep, onFinish }) {
   const { t } = useLanguage();
-  const [stepIndex, setStepIndex] = useState(0);
   const step = TOUR_STEPS[stepIndex];
   const rect = useTargetRect(step.selector);
   const steps = t("tour.steps");
@@ -108,7 +105,7 @@ export default function TourCoach({ onFinish }) {
         aria-live="polite"
         style={
           pos
-            ? { top: pos.top, left: pos.left, width: CALLOUT_WIDTH }
+            ? { ...pos, width: CALLOUT_WIDTH }
             : { top: "50%", left: "50%", width: CALLOUT_WIDTH, transform: "translate(-50%, -50%)" }
         }
       >
@@ -121,13 +118,13 @@ export default function TourCoach({ onFinish }) {
           </button>
           <div className="tour-actions-nav">
             {stepIndex > 0 && (
-              <button className="btn" onClick={() => setStepIndex((i) => i - 1)}>
+              <button className="btn" onClick={() => onStep(stepIndex - 1)}>
                 {t("tour.back")}
               </button>
             )}
             <button
               className="btn btn-primary"
-              onClick={() => (isLast ? onFinish() : setStepIndex((i) => i + 1))}
+              onClick={() => (isLast ? onFinish() : onStep(stepIndex + 1))}
             >
               {isLast ? t("tour.done") : t("tour.next")}
             </button>

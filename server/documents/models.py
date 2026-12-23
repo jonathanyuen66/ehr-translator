@@ -5,6 +5,9 @@ from django.db import models
 class Document(models.Model):
     class Status(models.TextChoices):
         PROCESSING = "processing", "Processing"
+        # Text extracted and redactions proposed; nothing goes to the AI until
+        # the owner has checked them and confirmed (DocumentViewSet.confirm).
+        REVIEW = "review", "Needs review"
         READY = "ready", "Ready"
         FAILED = "failed", "Failed"
 
@@ -23,6 +26,15 @@ class Document(models.Model):
     content_hash = models.CharField(max_length=64, blank=True, db_index=True)
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.PROCESSING)
     extracted_text = models.TextField(blank=True)
+    # Where each word of extracted_text sits on the page, and which of those
+    # words are hidden from the AI — see redaction.py for both shapes.
+    layout = models.JSONField(default=dict, blank=True)
+    redactions = models.JSONField(default=dict, blank=True)
+    # The exact text the owner approved, and the only version of a reviewed
+    # document the AI is ever given. Null confirmed_at with status READY means
+    # the document predates the review step.
+    redacted_text = models.TextField(blank=True)
+    redaction_confirmed_at = models.DateTimeField(null=True, blank=True)
     # Language-independent output of the "identify findings + gather real
     # PubMed candidates" pass, cached so switching the annotation language
     # later only needs one more Gemini call, not a full re-run.
@@ -91,6 +103,7 @@ class DocumentAccessLog(models.Model):
 
     class Action(models.TextChoices):
         UPLOAD = "upload", "Uploaded"
+        CONFIRM = "confirm", "Confirmed redactions"
         VIEW = "view", "Viewed"
         DOWNLOAD = "download", "Downloaded"
         DELETE = "delete", "Deleted"

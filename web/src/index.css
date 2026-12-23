@@ -1052,7 +1052,6 @@ button.term-highlight {
   box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.55);
   pointer-events: none;
   z-index: 60;
-  transition: top 0.2s ease, left 0.2s ease, width 0.2s ease, height 0.2s ease;
 }
 
 .tour-callout {
@@ -1197,6 +1196,145 @@ button.term-highlight {
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
+}
+
+/* ---- Redaction review ---- */
+.review-doc-name {
+  margin: 0;
+  color: var(--muted);
+}
+
+.review-page {
+  position: relative;
+  margin: 0 auto 1rem;
+  max-width: 60rem;
+  cursor: text;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.review-page:last-child {
+  margin-bottom: 0;
+}
+
+.review-page canvas,
+.review-page img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+/* Always black, in either theme: the page underneath is always white. */
+.review-bar {
+  position: absolute;
+  background: #111;
+  outline: 1px solid #111;
+  border-radius: 1px;
+  cursor: pointer;
+}
+
+.review-selection {
+  position: absolute;
+  background: color-mix(in srgb, var(--accent) 45%, transparent);
+  pointer-events: none;
+}
+
+.review-popover {
+  position: absolute;
+  z-index: 5;
+  width: 17rem;
+  max-width: 100%;
+  padding: 0.85rem 1rem;
+  background: var(--panel);
+  border: 1px solid var(--accent);
+  border-radius: 2px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+  cursor: default;
+}
+
+.review-popover-text {
+  margin: 0 0 0.7rem;
+  font-size: 0.92rem;
+  max-height: 6rem;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.review-popover-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.review-text {
+  margin: 0;
+}
+
+.review-label {
+  display: block;
+  margin: 0 0 0.5rem;
+  font-family: system-ui, sans-serif;
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.review-list {
+  margin-bottom: 1.5rem;
+}
+
+.review-list .viewer-hint {
+  margin: 0 0 0.5rem;
+}
+
+.review-list ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.review-list li {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 1rem;
+  padding: 0.45rem 0;
+  border-top: 1px solid var(--line);
+  font-size: 0.9rem;
+  overflow-wrap: anywhere;
+}
+
+.review-list small {
+  color: var(--muted);
+}
+
+.review-list .btn-link {
+  flex: none;
+}
+
+.review-none,
+.review-progress {
+  margin: 0 0 1rem;
+  font-size: 0.92rem;
+  line-height: 1.55;
+}
+
+/* Stays in view at the foot of the panel however long the lists above get. */
+.review-confirm {
+  position: sticky;
+  bottom: 0;
+  padding: 1rem 0 0.25rem;
+  background: var(--bg);
+  border-top: 1px solid var(--line);
+}
+
+.review-confirm .viewer-hint {
+  margin-bottom: 0;
+}
+
+@media (max-width: 860px) {
+  .review-confirm {
+    position: static;
+  }
 }
 
 /* ---- Dashboard ---- */
@@ -1398,6 +1536,11 @@ button.term-highlight {
 
 .pill-ready {
   background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.pill-review {
   border-color: var(--accent);
   color: var(--accent);
 }

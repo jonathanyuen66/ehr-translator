@@ -94,14 +94,38 @@ export function explainTerm(id, term, language = "en") {
   });
 }
 
-export async function fetchDocumentFile(id) {
+// The words of a document awaiting review, where they sit on the page, and
+// which are hidden from the AI.
+export function fetchReview(id) {
+  return request(`/api/documents/${id}/review/`);
+}
+
+export function saveReview(id, choices) {
+  return request(`/api/documents/${id}/review/`, { method: "POST", body: JSON.stringify(choices) });
+}
+
+// Locks in the redactions and generates the explanation — takes about a minute.
+export function confirmReview(id, choices) {
+  return request(`/api/documents/${id}/confirm/`, { method: "POST", body: JSON.stringify(choices) });
+}
+
+export function fetchDocumentFile(id) {
+  return fetchBlob(`/api/documents/${id}/file/`);
+}
+
+// A photo upload as a JPEG any browser can show, the right way up.
+export function fetchDocumentPreview(id) {
+  return fetchBlob(`/api/documents/${id}/preview/`);
+}
+
+async function fetchBlob(path) {
   const token = getToken();
   const headers = {};
   if (token) headers.Authorization = `Token ${token}`;
 
   // A plain <iframe src="..."> load can't attach an Authorization header,
   // so the PDF is fetched here and handed to the viewer as a blob URL instead.
-  const res = await fetch(`${API_BASE}/api/documents/${id}/file/`, { headers });
+  const res = await fetch(`${API_BASE}${path}`, { headers });
   if (res.status === 401 && token) notifyUnauthorized();
   if (!res.ok) throw new Error(`Failed to load file (${res.status})`);
   return res.blob();

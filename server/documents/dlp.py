@@ -1,5 +1,4 @@
 import logging
-import re
 
 from django.conf import settings
 from google.cloud import dlp_v2
@@ -38,13 +37,15 @@ def _get_client():
     return _client
 
 
-def redact(text: str) -> str:
+def find_spans(text: str) -> list[tuple[int, int]]:
     """First pass of the redaction pipeline: run the raw extracted text
-    through Cloud DLP's pre-built HIPAA-identifier detectors before it ever
-    reaches the second-pass regex/NER logic in deidentify.py. This is a
-    defense-in-depth layer, not a replacement for that second pass — DLP's
-    generic detectors and the app's clinical-context-aware regex/NER catch
-    different things.
+    through Cloud DLP's pre-built HIPAA-identifier detectors, returning the
+    (start, end) offsets of everything it flags. Offsets rather than
+    already-redacted text because the review screen has to draw each
+    redaction on the page, and let the reader undo it, before anything is
+    actually removed. This is a defense-in-depth layer, not a replacement for
+    the passes in deidentify.py — DLP's generic detectors and the app's
+    clinical-context-aware regex/NER catch different things.
 
     Skips (with a one-time warning) if DLP_PROJECT_ID isn't configured, so
     local dev works without GCP credentials. In any deployed environment this
@@ -52,10 +53,11 @@ def redact(text: str) -> str:
     the API call itself fails, the exception is left to propagate: callers
     must not treat that as "nothing to redact", since silently falling
     through to just the second pass on an API failure would be a silent
-    coverage gap, not a graceful degradation.
+    coverage gap, not a graceful degradation. The same goes for a truncated
+    findings list.
     """
     if not text:
-        return text
+        return []
 
     if not settings.DLP_PROJECT_ID:
         global _warned_not_configured
@@ -66,43 +68,19 @@ def redact(text: str) -> str:
                 "before processing any real patient data."
             )
             _warned_not_configured = True
-        return text
+        return []
 
-    parent = f"projects/{settings.DLP_PROJECT_ID}/locations/global"
-    inspect_config = {"info_types": [{"name": name} for name in _INFO_TYPES]}
-    deidentify_config = {
-        "info_type_transformations": {
-            "transformations": [
-                {
-                    "primitive_transformation": {
-                        "replace_config": {
-                            "new_value": {"string_value": "[REDACTED]"}
-                        }
-                    }
-                }
-            ]
-        }
-    }
-    response = _get_client().deidentify_content(
+    response = _get_client().inspect_content(
         request={
-            "parent": parent,
-            "inspect_config": inspect_config,
-            "deidentify_config": deidentify_config,
+            "parent": f"projects/{settings.DLP_PROJECT_ID}/locations/global",
+            "inspect_config": {"info_types": [{"name": name} for name in _INFO_TYPES]},
             "item": {"value": text},
         }
     )
-    return _collapse_adjacent_tokens(response.item.value)
-
-
-# DLP replaces each finding independently, so overlapping findings (e.g.
-# PERSON_NAME matching "maria" and "garcia" as two separate findings, both
-# nested inside a single EMAIL_ADDRESS match on "maria.garcia@example.com")
-# produce runs of back-to-back "[REDACTED]" tokens for what should read as
-# one redacted span. Harmless for privacy — nothing leaks — but it wastes
-# real tokens on every downstream Gemini call for zero information, so it's
-# collapsed here rather than left in.
-_ADJACENT_TOKENS_REGEX = re.compile(r"\[REDACTED\](?:\s*\[REDACTED\])+")
-
-
-def _collapse_adjacent_tokens(text: str) -> str:
-    return _ADJACENT_TOKENS_REGEX.sub("[REDACTED]", text)
+    if response.result.findings_truncated:
+        raise RuntimeError("Cloud DLP returned a truncated list of findings.")
+    # codepoint_range, not byte_range: Python strings index by code point.
+    return [
+        (f.location.codepoint_range.start, f.location.codepoint_range.end)
+        for f in response.result.findings
+    ]
